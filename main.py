@@ -8,10 +8,10 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qsl
 
-import asyncpg
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 
 # -----------------------------------------------------------------------------
 # Jerry Shop — Telegram bot + Telegram Mini App in one Python file.
-# Product data and orders are stored in Render PostgreSQL, never in local files.
+# Database-free edition: data lives in process memory and resets on restarts.
 # -----------------------------------------------------------------------------
 
 logging.basicConfig(
@@ -43,7 +43,6 @@ log = logging.getLogger("jerry-shop")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID_RAW = os.getenv("ADMIN_ID", "").strip()
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 STORE_NAME = os.getenv("STORE_NAME", "Jerry").strip() or "Jerry"
 WEBHOOK_SECRET_RAW = os.getenv("WEBHOOK_SECRET", "jerry-default-webhook-secret")
 WEBHOOK_SECRET = (
@@ -61,49 +60,24 @@ try:
 except (TypeError, ValueError):
     ADMIN_ID = 0
 
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
-
 bot: Bot | None = None
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
-pool: asyncpg.Pool | None = None
+
+# In-memory storage. Render free instances may restart or sleep, so this data is
+# temporary and will be cleared whenever the process restarts.
+products: dict[int, dict[str, Any]] = {}
+orders: dict[int, dict[str, Any]] = {}
+next_product_id = 1
+next_order_id = 1
+data_lock = asyncio.Lock()
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS products (
-    id BIGSERIAL PRIMARY KEY,
-    title TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    category TEXT NOT NULL DEFAULT 'Sichqonchalar',
-    price BIGINT NOT NULL CHECK (price >= 0),
-    stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
-    image_url TEXT NOT NULL DEFAULT '',
-    is_active BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS products_active_idx ON products (is_active, id DESC);
-
-CREATE TABLE IF NOT EXISTS orders (
-    id BIGSERIAL PRIMARY KEY,
-    tg_user_id BIGINT NOT NULL,
-    username TEXT NOT NULL DEFAULT '',
-    customer_name TEXT NOT NULL,
-    phone TEXT NOT NULL,
-    address TEXT NOT NULL,
-    comment TEXT NOT NULL DEFAULT '',
-    payment_method TEXT NOT NULL,
-    items JSONB NOT NULL,
-    total BIGINT NOT NULL CHECK (total >= 0),
-    status TEXT NOT NULL DEFAULT 'Yangi',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS orders_user_idx ON orders (tg_user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS orders_status_idx ON orders (status, created_at DESC);
-"""
+# No SQL schema or external database is used in this version.
 
 
 # ------------------------------- Mini App HTML -------------------------------
@@ -257,10 +231,22 @@ class StatusIn(BaseModel):
 
 # ----------------------------- Core utilities --------------------------------
 
-async def require_pool() -> asyncpg.Pool:
-    if pool is None:
-        raise HTTPException(status_code=503, detail="Ma’lumotlar bazasi hozircha tayyor emas")
-    return pool
+def public_product(product: dict[str, Any]) -> dict[str, Any]:
+    """Return the product fields used by the Mini App."""
+    return {
+        "id": product["id"],
+        "title": product["title"],
+        "description": product["description"],
+        "category": product["category"],
+        "price": product["price"],
+        "stock": product["stock"],
+        "image_url": product["image_url"],
+    }
+
+
+def public_order(order: dict[str, Any]) -> dict[str, Any]:
+    """Return a detached order object suitable for JSON responses."""
+    return {**order, "items": [dict(item) for item in order["items"]]}
 
 
 def validate_telegram_init_data(init_data: str) -> dict[str, Any]:
@@ -304,14 +290,6 @@ async def admin_user(request: Request) -> dict[str, Any]:
     if not ADMIN_ID or user["id"] != ADMIN_ID:
         raise HTTPException(status_code=403, detail="Bu bo‘lim faqat administrator uchun")
     return user
-
-
-def row_to_order(row: asyncpg.Record) -> dict[str, Any]:
-    data = dict(row)
-    if isinstance(data.get("items"), str):
-        data["items"] = json.loads(data["items"])
-    data["created_at"] = data["created_at"].isoformat()
-    return data
 
 
 def app_web_url() -> str:
@@ -363,21 +341,27 @@ async def cmd_admin(message: Message) -> None:
 async def cmd_myorders(message: Message) -> None:
     if not message.from_user:
         return
-    db = await require_pool()
-    rows = await db.fetch(
-        "SELECT id, items, total, status, created_at FROM orders WHERE tg_user_id=$1 ORDER BY created_at DESC LIMIT 10",
-        message.from_user.id,
-    )
+    async with data_lock:
+        rows = [
+            public_order(order)
+            for order in orders.values()
+            if order["tg_user_id"] == message.from_user.id
+        ]
+    rows.sort(key=lambda order: order["created_at"], reverse=True)
+    rows = rows[:10]
     if not rows:
         await message.answer("Sizda hozircha buyurtmalar yo‘q.", reply_markup=webapp_keyboard())
         return
     lines = ["<b>Oxirgi buyurtmalaringiz:</b>"]
     for row in rows:
-        items = row["items"] if isinstance(row["items"], list) else json.loads(row["items"])
-        item_text = ", ".join(f"{html.escape(str(i['title']))} × {i['quantity']}" for i in items)
+        item_text = ", ".join(
+            f"{html.escape(str(item['title']))} × {item['quantity']}"
+            for item in row["items"]
+        )
+        total = int(row["total"])
         lines.append(
             f"\n<b>#{row['id']}</b> — {html.escape(row['status'])}\n"
-            f"{item_text}\nJami: <b>{row['total']:,} so‘m</b>"
+            f"{item_text}\nJami: <b>{total:,} so‘m</b>"
         )
     await message.answer("\n".join(lines), reply_markup=webapp_keyboard())
 
@@ -441,21 +425,16 @@ async def support_non_text(message: Message) -> None:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    global bot, pool
+    global bot
     missing = [key for key, value in {
         "BOT_TOKEN": BOT_TOKEN,
         "ADMIN_ID": ADMIN_ID_RAW,
-        "DATABASE_URL": DATABASE_URL,
         "Render public URL": APP_URL,
     }.items() if not value]
     if missing:
         raise RuntimeError("Render Environment Variables yetishmayapti: " + ", ".join(missing))
     if ADMIN_ID <= 0:
         raise RuntimeError("ADMIN_ID faqat raqamli Telegram ID bo‘lishi kerak")
-
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=60)
-    async with pool.acquire() as conn:
-        await conn.execute(SCHEMA_SQL)
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await bot.set_my_commands([
@@ -472,16 +451,14 @@ async def lifespan(application: FastAPI):
         allowed_updates=dp.resolve_used_update_types(),
         drop_pending_updates=False,
     )
+    log.warning("Jerry Shop started without a database. Products and orders are temporary RAM data.")
     log.info("Jerry Shop started. Mini App: %s", app_web_url())
     try:
         yield
     finally:
         if bot:
-            # Keep the webhook registered during Render restarts/deploys.
-            # The next instance re-registers the same URL and secret at startup.
             await bot.session.close()
-        if pool:
-            await pool.close()
+            bot = None
 
 
 app = FastAPI(title="Jerry Shop Telegram Bot", version="1.0.0", lifespan=lifespan)
@@ -504,12 +481,10 @@ async def mini_app():
 
 @app.get("/api/catalog")
 async def catalog():
-    db = await require_pool()
-    rows = await db.fetch(
-        "SELECT id, title, description, category, price, stock, image_url "
-        "FROM products WHERE is_active=TRUE ORDER BY created_at DESC, id DESC"
-    )
-    return [dict(row) for row in rows]
+    async with data_lock:
+        rows = [public_product(product) for product in products.values() if product["is_active"]]
+    rows.sort(key=lambda product: product["id"], reverse=True)
+    return rows
 
 
 @app.post("/api/session")
@@ -525,8 +500,8 @@ async def session_info(request: Request):
 
 @app.post("/api/checkout")
 async def checkout(data: CheckoutIn, request: Request):
+    global next_order_id
     user = await auth_user(request)
-    db = await require_pool()
     phone = data.customer.phone.strip()
     if not re.fullmatch(r"[+()0-9\-\s]{7,25}", phone):
         raise HTTPException(status_code=422, detail="Telefon raqamini to‘g‘ri kiriting")
@@ -536,50 +511,51 @@ async def checkout(data: CheckoutIn, request: Request):
     quantities: dict[int, int] = {}
     for item in data.items:
         quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
-    if any(q > 50 for q in quantities.values()):
+    if any(quantity > 50 for quantity in quantities.values()):
         raise HTTPException(status_code=422, detail="Bitta mahsulotdan 50 tadan ortiq buyurtma qilib bo‘lmaydi")
 
     order_items: list[dict[str, Any]] = []
     total = 0
-    try:
-        async with db.acquire() as conn:
-            async with conn.transaction():
-                rows = await conn.fetch(
-                    "SELECT id, title, price, stock, is_active FROM products WHERE id = ANY($1::bigint[]) FOR UPDATE",
-                    list(quantities.keys()),
-                )
-                product_map = {int(r["id"]): r for r in rows}
-                for product_id, quantity in quantities.items():
-                    product = product_map.get(product_id)
-                    if not product or not product["is_active"]:
-                        raise HTTPException(status_code=409, detail="Mahsulotlardan biri endi mavjud emas. Katalogni yangilang.")
-                    if product["stock"] < quantity:
-                        raise HTTPException(status_code=409, detail=f"{product['title']} mahsulotidan omborda yetarli qolmagan")
-                    item_price = int(product["price"])
-                    order_items.append({
-                        "product_id": product_id,
-                        "title": product["title"],
-                        "price": item_price,
-                        "quantity": quantity,
-                    })
-                    total += item_price * quantity
-                for product_id, quantity in quantities.items():
-                    await conn.execute(
-                        "UPDATE products SET stock=stock-$1, updated_at=NOW() WHERE id=$2",
-                        quantity, product_id,
-                    )
-                username = str(user.get("username") or "")
-                order_id = await conn.fetchval(
-                    "INSERT INTO orders (tg_user_id, username, customer_name, phone, address, comment, payment_method, items, total) "
-                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9) RETURNING id",
-                    user["id"], username, data.customer.name.strip(), phone,
-                    data.customer.address.strip(), data.customer.comment.strip(),
-                    data.payment_method, json.dumps(order_items, ensure_ascii=False), total,
-                )
-    except HTTPException:
-        raise
+    async with data_lock:
+        # Validate every item before changing stock, so checkout is all-or-nothing.
+        for product_id, quantity in quantities.items():
+            product = products.get(product_id)
+            if not product or not product["is_active"]:
+                raise HTTPException(status_code=409, detail="Mahsulotlardan biri endi mavjud emas. Katalogni yangilang.")
+            if product["stock"] < quantity:
+                raise HTTPException(status_code=409, detail=f"{product['title']} mahsulotidan omborda yetarli qolmagan")
+            item_price = int(product["price"])
+            order_items.append({
+                "product_id": product_id,
+                "title": product["title"],
+                "price": item_price,
+                "quantity": quantity,
+            })
+            total += item_price * quantity
 
-    # A Telegram notification failure must not undo a committed order.
+        for product_id, quantity in quantities.items():
+            products[product_id]["stock"] -= quantity
+
+        order_id = next_order_id
+        next_order_id += 1
+        order = {
+            "id": order_id,
+            "tg_user_id": user["id"],
+            "username": str(user.get("username") or ""),
+            "customer_name": data.customer.name.strip(),
+            "phone": phone,
+            "address": data.customer.address.strip(),
+            "comment": data.customer.comment.strip(),
+            "payment_method": data.payment_method,
+            "items": order_items,
+            "total": total,
+            "status": "Yangi",
+            "created_at": utc_now(),
+            "updated_at": utc_now(),
+        }
+        orders[order_id] = order
+
+    # A Telegram notification failure does not undo an accepted in-memory order.
     if bot:
         lines = [
             f"🛒 <b>Yangi buyurtma #{order_id}</b>",
@@ -605,38 +581,32 @@ async def checkout(data: CheckoutIn, request: Request):
 @app.get("/api/my-orders")
 async def my_orders(request: Request):
     user = await auth_user(request)
-    db = await require_pool()
-    rows = await db.fetch(
-        "SELECT id, items, total, status, created_at FROM orders WHERE tg_user_id=$1 ORDER BY created_at DESC LIMIT 30",
-        user["id"],
-    )
-    return [row_to_order(row) for row in rows]
+    async with data_lock:
+        rows = [
+            public_order(order)
+            for order in orders.values()
+            if order["tg_user_id"] == user["id"]
+        ]
+    rows.sort(key=lambda order: order["created_at"], reverse=True)
+    return rows[:30]
 
 
 @app.patch("/api/my-orders/{order_id}/cancel")
 async def cancel_my_order(order_id: int, request: Request):
     user = await auth_user(request)
-    db = await require_pool()
-    async with db.acquire() as conn:
-        async with conn.transaction():
-            row = await conn.fetchrow(
-                "SELECT status,items FROM orders WHERE id=$1 AND tg_user_id=$2 FOR UPDATE",
-                order_id, user["id"],
-            )
-            if not row:
-                raise HTTPException(status_code=404, detail="Buyurtma topilmadi")
-            if row["status"] != "Yangi":
-                raise HTTPException(status_code=409, detail="Buyurtma faqat operator tasdiqlashidan oldin bekor qilinadi")
-            items = row["items"] if isinstance(row["items"], list) else json.loads(row["items"])
-            for item in items:
-                await conn.execute(
-                    "UPDATE products SET stock=stock+$1, updated_at=NOW() WHERE id=$2",
-                    int(item["quantity"]), int(item["product_id"]),
-                )
-            await conn.execute(
-                "UPDATE orders SET status='Bekor qilindi', updated_at=NOW() WHERE id=$1",
-                order_id,
-            )
+    async with data_lock:
+        order = orders.get(order_id)
+        if not order or order["tg_user_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="Buyurtma topilmadi")
+        if order["status"] != "Yangi":
+            raise HTTPException(status_code=409, detail="Buyurtma faqat operator tasdiqlashidan oldin bekor qilinadi")
+        for item in order["items"]:
+            product = products.get(int(item["product_id"]))
+            if product:
+                product["stock"] += int(item["quantity"])
+        order["status"] = "Bekor qilindi"
+        order["updated_at"] = utc_now()
+
     if bot:
         try:
             await bot.send_message(ADMIN_ID, f"⚠️ Mijoz <b>#{order_id}</b> buyurtmasini bekor qildi.")
@@ -648,61 +618,74 @@ async def cancel_my_order(order_id: int, request: Request):
 @app.get("/api/admin/dashboard")
 async def admin_dashboard(request: Request):
     await admin_user(request)
-    db = await require_pool()
-    async with db.acquire() as conn:
-        stats = await conn.fetchrow(
-            "SELECT (SELECT COUNT(*) FROM products WHERE is_active=TRUE) AS products, "
-            "(SELECT COUNT(*) FROM orders) AS orders, "
-            "(SELECT COALESCE(SUM(total),0) FROM orders WHERE status='Yetkazildi') AS revenue"
-        )
-        product_rows = await conn.fetch(
-            "SELECT id,title,description,category,price,stock,image_url,is_active FROM products ORDER BY id DESC LIMIT 200"
-        )
-        order_rows = await conn.fetch(
-            "SELECT id,tg_user_id,username,customer_name,phone,address,comment,payment_method,items,total,status,created_at "
-            "FROM orders ORDER BY created_at DESC LIMIT 100"
-        )
+    async with data_lock:
+        product_rows = [dict(product) for product in products.values()]
+        order_rows = [public_order(order) for order in orders.values()]
+        stats = {
+            "products": sum(1 for product in products.values() if product["is_active"]),
+            "orders": len(orders),
+            "revenue": sum(int(order["total"]) for order in orders.values() if order["status"] == "Yetkazildi"),
+        }
+    product_rows.sort(key=lambda product: product["id"], reverse=True)
+    order_rows.sort(key=lambda order: order["created_at"], reverse=True)
     return {
-        "stats": dict(stats),
-        "products": [dict(r) for r in product_rows],
-        "orders": [row_to_order(r) for r in order_rows],
+        "stats": stats,
+        "products": product_rows[:200],
+        "orders": order_rows[:100],
     }
 
 
 @app.post("/api/admin/products")
 async def save_product(data: ProductIn, request: Request):
+    global next_product_id
     await admin_user(request)
-    db = await require_pool()
     image_url = data.image_url.strip()
     if image_url and not re.match(r"^https://", image_url, re.IGNORECASE):
         raise HTTPException(status_code=422, detail="Rasm havolasi https:// bilan boshlanishi kerak")
-    if data.id:
-        result = await db.execute(
-            "UPDATE products SET title=$1, description=$2, category=$3, price=$4, stock=$5, image_url=$6, is_active=TRUE, updated_at=NOW() WHERE id=$7",
-            data.title.strip(), data.description.strip(), data.category.strip(), data.price,
-            data.stock, image_url, data.id,
-        )
-        if result == "UPDATE 0":
-            raise HTTPException(status_code=404, detail="Mahsulot topilmadi")
-        return {"ok": True, "id": data.id}
-    product_id = await db.fetchval(
-        "INSERT INTO products(title,description,category,price,stock,image_url) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
-        data.title.strip(), data.description.strip(), data.category.strip(), data.price,
-        data.stock, image_url,
-    )
+
+    async with data_lock:
+        if data.id is not None:
+            product = products.get(data.id)
+            if product is None:
+                raise HTTPException(status_code=404, detail="Mahsulot topilmadi")
+            product.update({
+                "title": data.title.strip(),
+                "description": data.description.strip(),
+                "category": data.category.strip(),
+                "price": data.price,
+                "stock": data.stock,
+                "image_url": image_url,
+                "is_active": True,
+                "updated_at": utc_now(),
+            })
+            product_id = data.id
+        else:
+            product_id = next_product_id
+            next_product_id += 1
+            products[product_id] = {
+                "id": product_id,
+                "title": data.title.strip(),
+                "description": data.description.strip(),
+                "category": data.category.strip(),
+                "price": data.price,
+                "stock": data.stock,
+                "image_url": image_url,
+                "is_active": True,
+                "created_at": utc_now(),
+                "updated_at": utc_now(),
+            }
     return {"ok": True, "id": product_id}
 
 
 @app.delete("/api/admin/products/{product_id}")
 async def hide_product(product_id: int, request: Request):
     await admin_user(request)
-    db = await require_pool()
-    result = await db.execute(
-        "UPDATE products SET is_active=FALSE, updated_at=NOW() WHERE id=$1",
-        product_id,
-    )
-    if result == "UPDATE 0":
-        raise HTTPException(status_code=404, detail="Mahsulot topilmadi")
+    async with data_lock:
+        product = products.get(product_id)
+        if product is None:
+            raise HTTPException(status_code=404, detail="Mahsulot topilmadi")
+        product["is_active"] = False
+        product["updated_at"] = utc_now()
     return {"ok": True}
 
 
@@ -712,25 +695,23 @@ async def update_order(order_id: int, data: StatusIn, request: Request):
     allowed = {"Yangi", "Tasdiqlandi", "Tayyorlanmoqda", "Yetkazildi", "Bekor qilindi"}
     if data.status not in allowed:
         raise HTTPException(status_code=422, detail="Buyurtma holati noto‘g‘ri")
-    db = await require_pool()
-    async with db.acquire() as conn:
-        async with conn.transaction():
-            row = await conn.fetchrow("SELECT status,items,tg_user_id FROM orders WHERE id=$1 FOR UPDATE", order_id)
-            if not row:
-                raise HTTPException(status_code=404, detail="Buyurtma topilmadi")
-            previous = row["status"]
-            if data.status == "Bekor qilindi" and previous != "Bekor qilindi":
-                items = row["items"] if isinstance(row["items"], list) else json.loads(row["items"])
-                for item in items:
-                    await conn.execute(
-                        "UPDATE products SET stock=stock+$1, updated_at=NOW() WHERE id=$2",
-                        int(item["quantity"]), int(item["product_id"]),
-                    )
-            elif previous == "Bekor qilindi" and data.status != "Bekor qilindi":
-                # Do not silently re-open a canceled order: stock may have been sold meanwhile.
-                raise HTTPException(status_code=409, detail="Bekor qilingan buyurtmani qayta ochib bo‘lmaydi. Yangi buyurtma yarating.")
-            await conn.execute("UPDATE orders SET status=$1, updated_at=NOW() WHERE id=$2", data.status, order_id)
-            customer_id = int(row["tg_user_id"])
+
+    async with data_lock:
+        order = orders.get(order_id)
+        if order is None:
+            raise HTTPException(status_code=404, detail="Buyurtma topilmadi")
+        previous = order["status"]
+        if data.status == "Bekor qilindi" and previous != "Bekor qilindi":
+            for item in order["items"]:
+                product = products.get(int(item["product_id"]))
+                if product:
+                    product["stock"] += int(item["quantity"])
+        elif previous == "Bekor qilindi" and data.status != "Bekor qilindi":
+            raise HTTPException(status_code=409, detail="Bekor qilingan buyurtmani qayta ochib bo‘lmaydi. Yangi buyurtma yarating.")
+        order["status"] = data.status
+        order["updated_at"] = utc_now()
+        customer_id = int(order["tg_user_id"])
+
     if bot and previous != data.status:
         try:
             await bot.send_message(
